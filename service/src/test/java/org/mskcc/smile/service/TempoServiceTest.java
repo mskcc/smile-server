@@ -560,7 +560,7 @@ public class TempoServiceTest {
     @Test
     public void testPromotedCohortSetsInitRunDateForExistingSamples() throws Exception {
         CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
-        Cohort savedCohort = saveProvisionalCohort(ccJson);
+        saveProvisionalCohort(ccJson);
         Tempo tempoBefore = tempoService.getTempoDataBySamplePrimaryId("MOCKREQUEST1_B_1");
         Assertions.assertTrue(StringUtils.isBlank(tempoBefore.getInitialPipelineRunDate()));
         Assertions.assertTrue(StringUtils.isBlank(tempoBefore.getEmbargoDate()));
@@ -570,6 +570,7 @@ public class TempoServiceTest {
         ccJson.setStatus("DELIVERED");
         ccJson.setDate("2024-06-01 12:00");
         Cohort deliveredCohort = new Cohort(ccJson);
+        Cohort savedCohort = cohortService.getCohortByCohortId(ccJson.getCohortId());
         Assertions.assertTrue(cohortService.hasCohortCompleteUpdates(savedCohort, deliveredCohort));
         savedCohort.addCohortComplete(deliveredCohort.getLatestCohortComplete());
         cohortService.saveCohort(savedCohort, new HashSet<>());
