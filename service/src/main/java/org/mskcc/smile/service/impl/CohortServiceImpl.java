@@ -1,6 +1,9 @@
 package org.mskcc.smile.service.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -53,6 +56,9 @@ public class CohortServiceImpl implements CohortService {
     private ObjectMapper mapper = new ObjectMapper();
 
     private static final Log LOG = LogFactory.getLog(CohortServiceImpl.class);
+    private static final String MSKWESRP_COHORT_ID = "MSKWESRP";
+    private static final String PROVISIONAL_STATUS = "PROVISIONAL";
+    private static final int SAMPLE_CHUNK_SIZE = 50;
 
     @Override
     @Transactional(rollbackFor = {Exception.class})
@@ -84,6 +90,17 @@ public class CohortServiceImpl implements CohortService {
         // list), unlike the generic repository save() which cascades the whole object graph
         cohortCompleteRepository.mergeCohortCompleteEvent(cohort.getCohortId(),
                 savedCohortComplete.getId());
+
+        // samples do not have an initial pipeline run date while their cohort is provisional, so
+        // resolve the dates for all of its samples on delivery - not only for newly added samples
+        if (isPromotedFromProvisional(cohort)) {
+            List<String> primaryIds = sampleService.getSamplePrimaryIdsByCohortId(cohort.getCohortId());
+            if (!primaryIds.isEmpty()) {
+                LOG.info("Cohort " + cohort.getCohortId() + " is no longer provisional - updating TEMPO "
+                        + "data for " + primaryIds.size() + " samples...");
+                populateTempoData(primaryIds, resolveFallbackRunDate(cohort));
+            }
+        }
     }
 
     @Override
@@ -172,19 +189,19 @@ public class CohortServiceImpl implements CohortService {
 
     private Boolean updateCohortSampleList(Cohort cohort, Set<String> sampleIds) throws Exception {
         try {
-            // process samples in chunks of 50
+            // process samples in chunks
             List<String> sampleIdList = new ArrayList<>(sampleIds);
             List<String> primaryIds = new ArrayList<>();
             List<String> unknownSamples = new ArrayList<>();
-            int chunkSize = 50;
             boolean anyChunkMatched = false;
 
-            for (int i = 0; i < sampleIdList.size(); i += chunkSize) {
-                List<String> chunk = sampleIdList.subList(i, Math.min(i + chunkSize, sampleIdList.size()));
+            for (int i = 0; i < sampleIdList.size(); i += SAMPLE_CHUNK_SIZE) {
+                List<String> chunk = sampleIdList.subList(
+                        i, Math.min(i + SAMPLE_CHUNK_SIZE, sampleIdList.size()));
                 Map<String, Object> result = sampleService.getMatchedAndUnmatchedInputSampleIds(chunk);
                 if (result.isEmpty()) {
                     LOG.warn("None of the samples in chunk [" + i + "-"
-                            + Math.min(i + chunkSize, sampleIdList.size())
+                            + Math.min(i + SAMPLE_CHUNK_SIZE, sampleIdList.size())
                             + "] are known to SMILE - skipping chunk.");
                     unknownSamples.addAll(chunk);
                     continue;
@@ -207,41 +224,14 @@ public class CohortServiceImpl implements CohortService {
 
             // merge cohort-samples in chunks
             LOG.info("Adding cohort-sample edges in database for " + primaryIds.size() + " samples...");
-            for (int i = 0; i < primaryIds.size(); i += chunkSize) {
-                List<String> chunk = primaryIds.subList(i, Math.min(i + chunkSize, primaryIds.size()));
+            for (int i = 0; i < primaryIds.size(); i += SAMPLE_CHUNK_SIZE) {
+                List<String> chunk = primaryIds.subList(
+                        i, Math.min(i + SAMPLE_CHUNK_SIZE, primaryIds.size()));
                 cohortRepository.addCohortSampleRelationship(cohort.getCohortId(), chunk);
             }
             LOG.info("Done.");
 
-            // create tempo nodes for samples that do not already have tempo data in smile
-            Map<String, Object> samplesByTempoStatus = tempoService.sortSamplesByTempoStatus(primaryIds);
-            if (samplesByTempoStatus.containsKey("false")) {
-                LOG.info("Creating TEMPO nodes for cohort samples...");
-                List<String> samplesMissingTempoData = (List<String>) samplesByTempoStatus.get("false");
-                int actual = 0;
-                for (int i = 0; i < samplesMissingTempoData.size(); i += chunkSize) {
-                    List<String> chunk = samplesMissingTempoData.subList(
-                            i, Math.min(i + chunkSize, samplesMissingTempoData.size()));
-                    actual += tempoService.batchCreateTempoNodesForSamplePrimaryIds(chunk,
-                            cohort.getLatestCohortComplete().getDate());
-                }
-                if (actual != samplesMissingTempoData.size()) {
-                    LOG.error("Actual number of TEMPO nodes created does not match expected. "
-                            + "Actual = " + actual + ", expected = " + samplesMissingTempoData.size());
-                } else {
-                    LOG.info("Number of TEMPO nodes created = " + samplesMissingTempoData.size());
-                }
-                LOG.info("Done");
-            }
-
-            // re-calculate the initial pipeline rundate, embargo date, and access level for samples
-            // that already have tempo data in smile
-            if (samplesByTempoStatus.containsKey("true")) {
-                LOG.info("Updating TEMPO nodes for cohort samples...");
-                List<String> samplesWithTempoData = (List<String>) samplesByTempoStatus.get("true");
-                tempoService.batchUpdateTempoDataForSamplePrimaryIds(samplesWithTempoData);
-                LOG.info("Done. Number of TEMPO nodes updated = " + samplesWithTempoData.size());
-            }
+            populateTempoData(primaryIds, resolveFallbackRunDate(cohort));
 
             // log and report unknown samples for reference
             if (!unknownSamples.isEmpty()) {
@@ -257,8 +247,81 @@ public class CohortServiceImpl implements CohortService {
             return Boolean.TRUE;
         } catch (Exception e) {
             LOG.error("Error during attempt to update-merge cohort sample list for cohort: "
-                    + cohort.getCohortId());
+                    + cohort.getCohortId(), e);
             return Boolean.FALSE;
         }
+    }
+
+    private void populateTempoData(List<String> primaryIds, String fallbackDate) throws Exception {
+        // create tempo nodes for samples that do not already have tempo data in smile
+        Map<String, Object> samplesByTempoStatus = tempoService.sortSamplesByTempoStatus(primaryIds);
+        if (samplesByTempoStatus.containsKey("false")) {
+            LOG.info("Creating TEMPO nodes for cohort samples...");
+            List<String> samplesMissingTempoData = (List<String>) samplesByTempoStatus.get("false");
+            int actual = 0;
+            for (int i = 0; i < samplesMissingTempoData.size(); i += SAMPLE_CHUNK_SIZE) {
+                List<String> chunk = samplesMissingTempoData.subList(
+                        i, Math.min(i + SAMPLE_CHUNK_SIZE, samplesMissingTempoData.size()));
+                actual += tempoService.batchCreateTempoNodesForSamplePrimaryIds(chunk, fallbackDate);
+            }
+            if (actual != samplesMissingTempoData.size()) {
+                LOG.error("Actual number of TEMPO nodes created does not match expected. "
+                        + "Actual = " + actual + ", expected = " + samplesMissingTempoData.size());
+            } else {
+                LOG.info("Number of TEMPO nodes created = " + samplesMissingTempoData.size());
+            }
+            LOG.info("Done");
+        }
+
+        // re-calculate the initial pipeline rundate, embargo date, and access level for samples
+        // that already have tempo data in smile
+        if (samplesByTempoStatus.containsKey("true")) {
+            LOG.info("Updating TEMPO nodes for cohort samples...");
+            List<String> samplesWithTempoData = (List<String>) samplesByTempoStatus.get("true");
+            tempoService.batchUpdateTempoDataForSamplePrimaryIds(samplesWithTempoData, fallbackDate);
+            LOG.info("Done. Number of TEMPO nodes updated = " + samplesWithTempoData.size());
+        }
+    }
+
+    /**
+     * Resolves the initial pipeline run date for samples without a stored
+     * date that were not delivered in a cohort other than MSKWESRP.
+     * @param cohort
+     * @return String formatted as yyyy-MM-dd, or null if the cohort has not been delivered yet
+     */
+    private String resolveFallbackRunDate(Cohort cohort) {
+        // cohort updates carry the original delivery date of the cohort, so
+        // the date that samples are added to MSKWESRP is the current date
+        if (MSKWESRP_COHORT_ID.equalsIgnoreCase(cohort.getCohortId())) {
+            return LocalDate.now().toString();
+        }
+        CohortComplete latest = cohort.getLatestCohortComplete();
+        if (isProvisional(latest)) {
+            return null;
+        }
+        if (latest.getDate() != null && latest.getDate().matches("\\d{4}-\\d{2}-\\d{2}.*")) {
+            return latest.getDate().substring(0, 10);
+        }
+        // delivered without a valid date so use the date that the event was received
+        return latest.getImportDate() == null ? LocalDate.now().toString()
+                : Instant.ofEpochMilli(latest.getImportDate())
+                        .atZone(ZoneId.systemDefault()).toLocalDate().toString();
+    }
+
+    private boolean isProvisional(CohortComplete cohortComplete) {
+        return PROVISIONAL_STATUS.equalsIgnoreCase(cohortComplete.getStatus());
+    }
+
+    /**
+     * Returns true if the latest cohort complete event
+     * is the one that changed the cohort from provisional to delivered.
+     * @param cohort
+     * @return boolean
+     */
+    private boolean isPromotedFromProvisional(Cohort cohort) {
+        CohortComplete latest = cohort.getLatestCohortComplete(); // also sorts the list by import date
+        List<CohortComplete> events = cohort.getCohortCompleteList();
+        return events.size() > 1 && !StringUtils.isBlank(latest.getStatus()) && !isProvisional(latest)
+                && isProvisional(events.get(events.size() - 2));
     }
 }

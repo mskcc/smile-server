@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -17,6 +19,7 @@ import org.mskcc.smile.model.SmileRequest;
 import org.mskcc.smile.model.SmileSample;
 import org.mskcc.smile.model.tempo.BamComplete;
 import org.mskcc.smile.model.tempo.Cohort;
+import org.mskcc.smile.model.tempo.CohortComplete;
 import org.mskcc.smile.model.tempo.CohortValidationStatus;
 import org.mskcc.smile.model.tempo.MafComplete;
 import org.mskcc.smile.model.tempo.QcComplete;
@@ -546,6 +549,185 @@ public class TempoServiceTest {
         // verify that the tempo dates are set based on the fallback date
         Assertions.assertEquals("2024-06-01", tempo.getInitialPipelineRunDate());
         Assertions.assertEquals("2025-12-01", tempo.getEmbargoDate());
+    }
+
+    /**
+     * Provisional cohorts do not have a delivery date, so samples that only belong to a provisional
+     * cohort should not have an initial pipeline run date until that cohort is delivered. The sample
+     * list does not change on delivery, which mocks the "no new samples" path of the message handler.
+     * @throws Exception
+     */
+    @Test
+    public void testPromotedCohortSetsInitRunDateForExistingSamples() throws Exception {
+        CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        Cohort savedCohort = saveProvisionalCohort(ccJson);
+        Tempo tempoBefore = tempoService.getTempoDataBySamplePrimaryId("MOCKREQUEST1_B_1");
+        Assertions.assertTrue(StringUtils.isBlank(tempoBefore.getInitialPipelineRunDate()));
+        Assertions.assertTrue(StringUtils.isBlank(tempoBefore.getEmbargoDate()));
+        Assertions.assertEquals("MSK Embargo", tempoBefore.getAccessLevel());
+
+        // only the status and date differ between the provisional and the delivered events
+        ccJson.setStatus("DELIVERED");
+        ccJson.setDate("2024-06-01 12:00");
+        Cohort deliveredCohort = new Cohort(ccJson);
+        Assertions.assertTrue(cohortService.hasCohortCompleteUpdates(savedCohort, deliveredCohort));
+        savedCohort.addCohortComplete(deliveredCohort.getLatestCohortComplete());
+        cohortService.saveCohort(savedCohort, new HashSet<>());
+
+        for (String primaryId : ccJson.getTumorNormalPairsAsSet()) {
+            assertTempoDates(primaryId, "2024-06-01", "2025-12-01");
+        }
+        Assertions.assertEquals("MSK Public",
+                tempoService.getTempoDataBySamplePrimaryId("MOCKREQUEST1_B_1").getAccessLevel());
+    }
+
+    /**
+     * Cohorts can also be promoted by the cohort update handler, which only saves the cohort complete
+     * event. The date falls back on the day of the promotion if the event does not provide one.
+     * @throws Exception
+     */
+    @Test
+    public void testPromotedCohortWithoutDeliveryDate() throws Exception {
+        CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        Cohort savedCohort = saveProvisionalCohort(ccJson);
+        ccJson.setStatus("DELIVERED");
+        savedCohort.addCohortComplete(new CohortComplete(ccJson));
+        cohortService.saveCohortComplete(savedCohort);
+
+        LocalDate today = LocalDate.now();
+        assertTempoDates("MOCKREQUEST1_B_1", today.toString(), today.plusMonths(18).toString());
+    }
+
+    /**
+     * Promoting a cohort must not replace an initial pipeline run date with a later one.
+     * @throws Exception
+     */
+    @Test
+    public void testPromotedCohortDoesNotOverrideEarlierInitRunDate() throws Exception {
+        // samples MOCKREQUEST1_B_1 and MOCKREQUEST1_B_2 are first delivered on 2022-11-12
+        CohortCompleteJson ccJson2 = getCohortEventData("mockCohortCompleteCCSPPPQQQQ2");
+        cohortService.saveCohort(new Cohort(ccJson2), ccJson2.getTumorNormalPairsAsSet());
+
+        CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        Cohort savedCohort = saveProvisionalCohort(ccJson);
+        ccJson.setStatus("DELIVERED");
+        ccJson.setDate("2024-06-01 12:00");
+        savedCohort.addCohortComplete(new CohortComplete(ccJson));
+        cohortService.saveCohortComplete(savedCohort);
+
+        assertTempoDates("MOCKREQUEST1_B_1", "2022-11-12", "2024-05-12");
+        assertTempoDates("MOCKREQUEST1_B_3", "2024-06-01", "2025-12-01");
+    }
+
+    /**
+     * Recalculating the dates must not clear an access level that does not need to change.
+     * @throws Exception
+     */
+    @Test
+    public void testRecalculatingInitRunDatePreservesAccessLevel() throws Exception {
+        CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        ccJson.setDate(LocalDate.now() + " 12:00");
+        cohortService.saveCohort(new Cohort(ccJson), ccJson.getTumorNormalPairsAsSet());
+        String publishedAccessLevel = "Published (PMID 12345678)";
+        tempoService.updateTempoAccessLevel(Arrays.asList("MOCKREQUEST1_B_3"), publishedAccessLevel);
+
+        // saving the cohort again recalculates the dates and access level for its samples
+        cohortService.saveCohort(new Cohort(ccJson), ccJson.getTumorNormalPairsAsSet());
+        Assertions.assertEquals("MSK Embargo",
+                tempoService.getTempoDataBySamplePrimaryId("MOCKREQUEST1_B_1").getAccessLevel());
+        Assertions.assertEquals(publishedAccessLevel,
+                tempoService.getTempoDataBySamplePrimaryId("MOCKREQUEST1_B_3").getAccessLevel());
+    }
+
+    /**
+     * An existing initial pipeline run date must survive a cohort complete event with an empty date.
+     * @throws Exception
+     */
+    @Test
+    public void testEmptyCohortDateDoesNotClearInitRunDate() throws Exception {
+        CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        cohortService.saveCohort(new Cohort(ccJson), ccJson.getTumorNormalPairsAsSet());
+
+        CohortCompleteJson ccJson2 = getCohortEventData("mockCohortCompleteCCSPPPQQQQ2");
+        ccJson2.setDate("");
+        cohortService.saveCohort(new Cohort(ccJson2), ccJson2.getTumorNormalPairsAsSet());
+        assertTempoDates("MOCKREQUEST1_B_1", "2022-11-12", "2024-05-12");
+    }
+
+    /**
+     * Samples added to MSKWESRP that do not belong to another cohort use the date they were added
+     * instead of the MSKWESRP delivery date. All other samples keep their earlier date.
+     * @throws Exception
+     */
+    @Test
+    public void testSamplesAddedToMskWesRpInitRunDate() throws Exception {
+        // samples MOCKREQUEST1_B_1 and MOCKREQUEST1_B_2 already belong to another cohort
+        CohortCompleteJson ccJson2 = getCohortEventData("mockCohortCompleteCCSPPPQQQQ2");
+        cohortService.saveCohort(new Cohort(ccJson2), ccJson2.getTumorNormalPairsAsSet());
+
+        // MSKWESRP was first delivered long before these samples are added
+        CohortCompleteJson mskWesRpJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        mskWesRpJson.setCohortId("MSKWESRP");
+        mskWesRpJson.setDate("2020-01-01 12:00");
+        Cohort mskWesRp = new Cohort(mskWesRpJson);
+        cohortService.saveCohort(mskWesRp, Set.of("MOCKREQUEST1_B_4"));
+        // mock a sample that was added to MSKWESRP some time ago
+        sessionFactory.openSession().query("MATCH (t:Tempo)<-[:HAS_TEMPO]-(:Sample)-[:HAS_METADATA]->"
+                + "(:SampleMetadata {primaryId: 'MOCKREQUEST1_B_4'}) "
+                + "SET t.initialPipelineRunDate = '2025-01-15', t.embargoDate = '2026-07-15'",
+                new HashMap<>());
+
+        // the update handler replaces the full sample list
+        Assertions.assertTrue(cohortService.updateCohortSamplesList(mskWesRp,
+                mskWesRpJson.getTumorNormalPairsAsSet()));
+
+        LocalDate today = LocalDate.now();
+        assertTempoDates("MOCKREQUEST1_B_1", "2022-11-12", "2024-05-12");
+        assertTempoDates("MOCKREQUEST1_B_3", today.toString(), today.plusMonths(18).toString());
+        assertTempoDates("MOCKREQUEST1_B_4", "2025-01-15", "2026-07-15");
+
+        // the MSKWESRP delivery date must not leak into later updates from other cohorts
+        CohortCompleteJson ccJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        ccJson.setDate("2025-06-01 12:00");
+        cohortService.saveCohort(new Cohort(ccJson), ccJson.getTumorNormalPairsAsSet());
+        assertTempoDates("MOCKREQUEST1_B_3", "2025-06-01", "2026-12-01");
+        assertTempoDates("MOCKREQUEST1_B_4", "2025-01-15", "2026-07-15");
+    }
+
+    /**
+     * Samples that already have tempo data without dates, such as from a BAM complete event, also use
+     * the date they were added to MSKWESRP.
+     * @throws Exception
+     */
+    @Test
+    public void testSampleWithTempoDataAddedToMskWesRpInitRunDate() throws Exception {
+        tempoService.initAndSaveDefaultTempoData("MOCKREQUEST1_B_3", null);
+        CohortCompleteJson mskWesRpJson = getCohortEventData("mockCohortCompleteCCSPPPQQQQ");
+        mskWesRpJson.setCohortId("MSKWESRP");
+        cohortService.saveCohort(new Cohort(mskWesRpJson), Set.of("MOCKREQUEST1_B_3"));
+
+        LocalDate today = LocalDate.now();
+        assertTempoDates("MOCKREQUEST1_B_3", today.toString(), today.plusMonths(18).toString());
+
+        // saving the tempo data again must not clear the dates
+        Tempo tempo = new Tempo(sampleService.getSampleByInputId("MOCKREQUEST1_B_3"));
+        tempoService.saveTempoData(tempo);
+        assertTempoDates("MOCKREQUEST1_B_3", today.toString(), today.plusMonths(18).toString());
+    }
+
+    private Cohort saveProvisionalCohort(CohortCompleteJson ccJson) throws Exception {
+        ccJson.setStatus("PROVISIONAL");
+        ccJson.setDate(null);
+        cohortService.saveCohort(new Cohort(ccJson), ccJson.getTumorNormalPairsAsSet());
+        return cohortService.getCohortByCohortId(ccJson.getCohortId());
+    }
+
+    private void assertTempoDates(String primaryId, String initialPipelineRunDate, String embargoDate)
+            throws Exception {
+        Tempo tempo = tempoService.getTempoDataBySamplePrimaryId(primaryId);
+        Assertions.assertNotNull(tempo);
+        Assertions.assertEquals(initialPipelineRunDate, tempo.getInitialPipelineRunDate());
+        Assertions.assertEquals(embargoDate, tempo.getEmbargoDate());
     }
 
     @Test

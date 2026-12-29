@@ -194,6 +194,13 @@ public interface SmileSampleRepository extends Neo4jRepository<SmileSample, UUID
     List<SmileSample> findSamplesByCohortId(@Param("cohortId") String cohortId);
 
     @Query("""
+           MATCH (c: Cohort {cohortId: $cohortId})-[:HAS_COHORT_SAMPLE]->(s: Sample)
+           MATCH (s)-[:HAS_METADATA]->(sm: SampleMetadata)
+           RETURN DISTINCT sm.primaryId
+           """)
+    List<String> findSamplePrimaryIdsByCohortId(@Param("cohortId") String cohortId);
+
+    @Query("""
            MATCH (sm:SampleMetadata {primaryId: $primaryId})
            RETURN sm ORDER BY sm.importDate DESC LIMIT 1
            """)

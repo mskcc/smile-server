@@ -62,6 +62,11 @@ public class TempoServiceImpl implements TempoService {
         Tempo existingTempo = tempoRepository.findTempoBySmileSampleId(sample.getSmileSampleId());
         if (existingTempo != null) {
             tempo.setSmileTempoId(existingTempo.getSmileTempoId());
+            // carry over existing dates so that they are not cleared or replaced with later ones
+            if (StringUtils.isBlank(tempo.getInitialPipelineRunDate())) {
+                tempo.setInitialPipelineRunDate(existingTempo.getInitialPipelineRunDate());
+                tempo.setEmbargoDate(existingTempo.getEmbargoDate());
+            }
         }
 
         // if sample is a normal sample then no need to set values for custodian
@@ -173,9 +178,7 @@ public class TempoServiceImpl implements TempoService {
             LOG.debug("No Cohort Delivery Date found for sample with Primary ID: " + primaryId);
             return null;
         }
-        DateTimeFormatter runDateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
-        LocalDateTime initialPipelineRunDate = LocalDateTime.parse(dateString, runDateFormat);
-        return initialPipelineRunDate.toLocalDate(); // return date only
+        return LocalDate.parse(dateString, DATE_FORMATTER);
     }
 
     private void populateTempoData(SmileSample sample, Tempo tempo, String latestCohortCompleteDate)
@@ -199,6 +202,14 @@ public class TempoServiceImpl implements TempoService {
             } catch (DateTimeParseException e) {
                 LOG.error("Error parsing latest cohort complete date for sample with Primary ID: "
                     + primaryId, e);
+            }
+        }
+
+        // do not override an existing initial pipeline run date with a later one
+        if (!StringUtils.isBlank(tempo.getInitialPipelineRunDate())) {
+            LocalDate existingRunDate = LocalDate.parse(tempo.getInitialPipelineRunDate(), DATE_FORMATTER);
+            if (initialPipelineRunDate == null || existingRunDate.isBefore(initialPipelineRunDate)) {
+                initialPipelineRunDate = existingRunDate;
             }
         }
 
@@ -293,13 +304,18 @@ public class TempoServiceImpl implements TempoService {
     }
 
     @Override
-    public Integer batchCreateTempoNodesForSamplePrimaryIds(List<String> primaryIds, String ccDeliveryDate)
+    @Transactional(rollbackFor = {Exception.class})
+    public Integer batchCreateTempoNodesForSamplePrimaryIds(List<String> primaryIds, String fallbackDate)
             throws Exception {
-        return tempoRepository.batchCreateTempoNodesForSamplePrimaryIds(primaryIds, ccDeliveryDate);
+        Integer created = tempoRepository.batchCreateTempoNodesForSamplePrimaryIds(primaryIds);
+        tempoRepository.batchUpdateTempoDataForSamplePrimaryIds(primaryIds, fallbackDate);
+        return created;
     }
 
     @Override
-    public void batchUpdateTempoDataForSamplePrimaryIds(List<String> primaryIds) throws Exception {
-        tempoRepository.batchUpdateTempoDataForSamplePrimaryIds(primaryIds);
+    @Transactional(rollbackFor = {Exception.class})
+    public void batchUpdateTempoDataForSamplePrimaryIds(List<String> primaryIds, String fallbackDate)
+            throws Exception {
+        tempoRepository.batchUpdateTempoDataForSamplePrimaryIds(primaryIds, fallbackDate);
     }
 }

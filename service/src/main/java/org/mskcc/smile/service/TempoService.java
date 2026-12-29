@@ -28,7 +28,8 @@ public interface TempoService {
     void updateTempoAccessLevel(List<String> samplePrimaryIds, String accessLevel) throws Exception;
     TempoSample getTempoSampleDataBySamplePrimaryId(String primaryId) throws Exception;
     Map<String, Object> sortSamplesByTempoStatus(List<String> primaryIds) throws Exception;
-    Integer batchCreateTempoNodesForSamplePrimaryIds(List<String> primaryIds, String ccDeliveryDate)
+    Integer batchCreateTempoNodesForSamplePrimaryIds(List<String> primaryIds, String fallbackDate)
             throws Exception;
-    void batchUpdateTempoDataForSamplePrimaryIds(List<String> primaryIds) throws Exception;
+    void batchUpdateTempoDataForSamplePrimaryIds(List<String> primaryIds, String fallbackDate)
+            throws Exception;
 }
