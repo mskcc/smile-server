@@ -37,6 +37,7 @@ public interface SmileSampleService {
     void createSampleRequestRelationship(UUID smileSampleId, UUID smileRequestId);
     Boolean sampleExistsByInputId(String primaryId);
     List<SmileSample> getSamplesByCohortId(String cohortId) throws Exception;
+    List<String> getSamplePrimaryIdsByCohortId(String cohortId) throws Exception;
     List<SmileSample> getSamplesByCmoSampleName(String cmoSampleName) throws Exception;
     List<SmileSample> getSamplesByAltId(String altId) throws Exception;
     SampleMetadata getLatestSampleMetadataByPrimaryId(String primaryId) throws Exception;

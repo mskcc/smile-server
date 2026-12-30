@@ -223,3 +223,23 @@ MATCH (r: Request)
 WHERE r.additionalProperties IS NULL
 SET r.additionalProperties = "{}"
 RETURN true;
+
+// backfill missing Tempo.initialPipelineRunDate and Tempo.embargoDate for samples that were delivered in
+// a cohort other than MSKWESRP. Events without a valid delivery date fall back on their import date
+MATCH (t:Tempo)<-[:HAS_TEMPO]-(:Sample)<-[:HAS_COHORT_SAMPLE]-(c:Cohort)-[:HAS_COHORT_COMPLETE]->(cc:CohortComplete)
+WHERE COALESCE(t.initialPipelineRunDate, "") = ""
+AND toUpper(c.cohortId) <> "MSKWESRP"
+AND toUpper(COALESCE(cc.status, "")) <> "PROVISIONAL"
+WITH t, min(CASE WHEN cc.date =~ "[0-9]{4}-[0-9]{2}-[0-9]{2}.*" THEN left(cc.date, 10)
+    ELSE apoc.date.format(cc.importDate, "ms", "yyyy-MM-dd") END) AS initRunDate
+WHERE initRunDate IS NOT NULL
+SET t.initialPipelineRunDate = initRunDate,
+    t.embargoDate = toString(date(initRunDate) + duration({months: 18}))
+RETURN count(t)
+
+// report samples in MSKWESRP that are still missing an initial pipeline run date after the backfill. The
+// date they were added to MSKWESRP was not recorded so these need to be resolved manually
+MATCH (:Cohort {cohortId: "MSKWESRP"})-[:HAS_COHORT_SAMPLE]->(s:Sample)-[:HAS_TEMPO]->(t:Tempo)
+WHERE COALESCE(t.initialPipelineRunDate, "") = ""
+MATCH (s)-[:HAS_METADATA]->(sm:SampleMetadata)
+RETURN DISTINCT sm.primaryId

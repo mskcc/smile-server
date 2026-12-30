@@ -128,10 +128,15 @@ public interface TempoRepository extends Neo4jRepository<Tempo, UUID> {
            """)
     void updateSampleBilling(@Param("billing") SampleBillingJson billing);
 
+    // provisional events are not deliveries and the MSKWESRP delivery date does not reflect when
+    // a sample was added to it, so neither can be used as a sample's initial pipeline run date
     @Query("""
            MATCH (cc:CohortComplete)<-[:HAS_COHORT_COMPLETE]-(c:Cohort)-[:HAS_COHORT_SAMPLE]->
            (s:Sample)-[:HAS_METADATA]->(sm: SampleMetadata {primaryId: $primaryId})
-           RETURN cc.date ORDER BY cc.date ASC LIMIT 1
+           WHERE toUpper(c.cohortId) <> "MSKWESRP"
+            AND toUpper(COALESCE(cc.status, "")) <> "PROVISIONAL"
+            AND cc.date =~ "[0-9]{4}-[0-9]{2}-[0-9]{2}.*"
+           RETURN left(cc.date, 10) AS deliveryDate ORDER BY deliveryDate ASC LIMIT 1
            """)
     String findEarliestCohortDeliveryDateBySamplePrimaryId(@Param("primaryId") String primaryId);
 
@@ -190,103 +195,54 @@ public interface TempoRepository extends Neo4jRepository<Tempo, UUID> {
            """)
     List<Map<String, Object>> sortSamplesByTempoStatus(@Param("primaryIds") List<String> primaryIds);
 
-
-    @Query("""
-           MATCH (s:Sample)-[:HAS_METADATA]->(sm:SampleMetadata)
-           WHERE sm.primaryId in $primaryIds
-           WITH DISTINCT s
-           MATCH (r:Request)-[:HAS_SAMPLE]->(s)
-           WITH s, COLLECT(r)[0] AS r
-           WITH s, s.smileSampleId AS smileSampleId,
-           CASE WHEN (r.labHeadName IS NULL OR r.labHeadName = "")
-            THEN r.investigatorName ELSE r.labHeadName END AS custodianInformation,
-           COLLECT {
-            OPTIONAL MATCH (cc:CohortComplete)<-[:HAS_COHORT_COMPLETE]-(c:Cohort)-[:HAS_COHORT_SAMPLE]->(s)
-            RETURN cc.date ORDER BY cc.date ASC LIMIT 1
-           }[0] AS earliestDeliveryDate
-           WITH smileSampleId, custodianInformation, earliestDeliveryDate,
-           CASE WHEN (earliestDeliveryDate IS NULL OR earliestDeliveryDate = "")
-            THEN apoc.date.parse($ccDeliveryDate,"ms","yyyy-MM-dd HH:mm")
-            ELSE apoc.date.parse(earliestDeliveryDate,"ms","yyyy-MM-dd HH:mm") END AS initPipelineRunDatetime
-           WITH smileSampleId, custodianInformation, earliestDeliveryDate,
-            COALESCE(apoc.date.format(initPipelineRunDatetime, "ms", "yyyy-MM-dd"), "")
-             AS initialPipelineRunDate
-           WITH smileSampleId, custodianInformation, earliestDeliveryDate, initialPipelineRunDate,
-           CASE WHEN initialPipelineRunDate = "" THEN ""
-            ELSE  apoc.temporal.format(datetime(apoc.date.format(
-              apoc.date.parse(initialPipelineRunDate, "ms", "yyyy-MM-dd"), "ms", "yyyy-MM-dd"))
-              + Duration({months:18}), "yyyy-MM-dd") END AS embargoDate,
-           apoc.date.format(apoc.date.currentTimestamp(), "ms", "yyyy-MM-dd") AS today
-           WITH smileSampleId, today, custodianInformation, initialPipelineRunDate, embargoDate,
-           CASE WHEN (initialPipelineRunDate = "" OR today <= embargoDate)
-            THEN "MSK Embargo" ELSE "MSK Public"
-            END AS accessLevel
-           WITH DISTINCT smileSampleId, custodianInformation,
-            initialPipelineRunDate, embargoDate, accessLevel
-           CREATE (t:Tempo {
-            smileTempoId: randomUUID(),
-            custodianInformation: custodianInformation,
-            accessLevel: accessLevel,
-            initialPipelineRunDate: initialPipelineRunDate,
-            embargoDate: embargoDate,
-            billedBy: "", costCenter: ""})
-           WITH smileSampleId, t
-           MATCH (s:Sample {smileSampleId: smileSampleId})
-           MERGE (s)-[x:HAS_TEMPO]->(t)
-           RETURN COUNT(DISTINCT t)
-           """)
-    Integer batchCreateTempoNodesForSamplePrimaryIds(@Param("primaryIds") List<String> primaryIds,
-            @Param("ccDeliveryDate") String ccDeliveryDate);
-
+    // the initial pipeline run date, embargo date, and access level are
+    // resolved by batchUpdateTempoDataForSamplePrimaryIds
     @Query("""
            MATCH (s:Sample)-[:HAS_METADATA]->(sm:SampleMetadata)
            WHERE sm.primaryId IN $primaryIds
-           WITH s,
-           COLLECT {
-           OPTIONAL MATCH (cc:CohortComplete)<-[:HAS_COHORT_COMPLETE]-(c:Cohort)-[:HAS_COHORT_SAMPLE]->(s)
-            RETURN cc.date ORDER BY cc.date ASC LIMIT 1
-           }[0] AS earliestDeliveryDate
-           WITH s, earliestDeliveryDate,
-            apoc.date.format(apoc.date.currentTimestamp(), 'ms', 'yyyy-MM-dd') AS today
-           MATCH (s)-[:HAS_TEMPO]->(t:Tempo)
-           WITH s, t, earliestDeliveryDate, today,
-           CASE WHEN ((t.initialPipelineRunDate IS NULL OR t.initialPipelineRunDate = "")
-              AND (earliestDeliveryDate IS NULL)) THEN ""
-            ELSE CASE WHEN (t.initialPipelineRunDate IS NULL OR t.initialPipelineRunDate = ""
-              OR earliestDeliveryDate < t.initialPipelineRunDate)
-            THEN apoc.date.parse(earliestDeliveryDate,"ms","yyyy-MM-dd HH:mm")
-            ELSE apoc.date.parse(t.initialPipelineRunDate,"ms","yyyy-MM-dd")
-            END
-           END AS updatedInitRundatetime
-           WITH s,t,today, updatedInitRundatetime,
-            CASE WHEN (updatedInitRundatetime IS NULL OR updatedInitRundatetime = "")
-              THEN ""
-              ELSE apoc.date.format(updatedInitRundatetime,"ms","yyyy-MM-dd")
-            END AS finalUpdatedInitRundatetime
-           SET t.initialPipelineRunDate = finalUpdatedInitRundatetime
-           WITH s, t, today,
-           CASE WHEN (t.initialPipelineRunDate IS NULL OR t.initialPipelineRunDate = "")
-            THEN ""
-            ELSE apoc.temporal.format(datetime(
-              apoc.date.format(apoc.date.parse(t.initialPipelineRunDate, "ms", "yyyy-MM-dd"),
-              "ms", "yyyy-MM-dd")) + Duration({months:18}), 'yyyy-MM-dd')
-           END as updatedEmbargoDate
-           SET t.embargoDate = updatedEmbargoDate
-           WITH s,t,today,
-           CASE WHEN (t.initialPipelineRunDate IS NULL OR t.initialPipelineRunDate = "")
-            THEN t.accessLevel
-            ELSE
-            CASE
-              WHEN (today > t.embargoDate
-                AND (t.accessLevel = "" OR t.accessLevel IS NULL OR t.accessLevel = "MSK Embargo"))
-            THEN "MSK Public"
-            ELSE
-            CASE WHEN (today <= t.embargoDate AND (t.accessLevel = "" OR t.accessLevel IS NULL))
-            THEN "MSK Embargo"
-            END
-            END
-           END AS updatedAccessLevel
-           SET t.accessLevel = updatedAccessLevel
+           WITH DISTINCT s
+           MATCH (r:Request)-[:HAS_SAMPLE]->(s)
+           WITH s, COLLECT(r)[0] AS r
+           WITH s, CASE WHEN (r.labHeadName IS NULL OR r.labHeadName = "")
+            THEN r.investigatorName ELSE r.labHeadName END AS custodianInformation
+           CREATE (s)-[:HAS_TEMPO]->(t:Tempo {
+            smileTempoId: randomUUID(),
+            custodianInformation: COALESCE(custodianInformation, ""),
+            accessLevel: "MSK Embargo",
+            initialPipelineRunDate: "",
+            embargoDate: "",
+            billedBy: "", costCenter: ""})
+           RETURN COUNT(DISTINCT t)
            """)
-    void batchUpdateTempoDataForSamplePrimaryIds(@Param("primaryIds") List<String> primaryIds);
+    Integer batchCreateTempoNodesForSamplePrimaryIds(@Param("primaryIds") List<String> primaryIds);
+
+    // the fallback date only applies to samples without a cohort delivery date
+    // and an existing initial pipeline run date is never replaced with a later one
+    @Query("""
+           MATCH (s:Sample)-[:HAS_METADATA]->(sm:SampleMetadata)
+           WHERE sm.primaryId IN $primaryIds
+           MATCH (s)-[:HAS_TEMPO]->(t:Tempo)
+           WITH DISTINCT s, t
+           WITH t, COLLECT {
+            MATCH (cc:CohortComplete)<-[:HAS_COHORT_COMPLETE]-(c:Cohort)-[:HAS_COHORT_SAMPLE]->(s)
+            WHERE toUpper(c.cohortId) <> "MSKWESRP"
+             AND toUpper(COALESCE(cc.status, "")) <> "PROVISIONAL"
+             AND cc.date =~ "[0-9]{4}-[0-9]{2}-[0-9]{2}.*"
+            RETURN left(cc.date, 10) AS deliveryDate ORDER BY deliveryDate ASC LIMIT 1
+           }[0] AS earliestDeliveryDate
+           WITH t, [d IN [t.initialPipelineRunDate, COALESCE(earliestDeliveryDate, $fallbackDate)]
+            WHERE d =~ "[0-9]{4}-[0-9]{2}-[0-9]{2}.*" | left(d, 10)] AS runDates
+           WITH t, COALESCE(apoc.coll.min(runDates), "") AS initialPipelineRunDate
+           WITH t, initialPipelineRunDate, CASE WHEN initialPipelineRunDate = "" THEN ""
+            ELSE toString(date(initialPipelineRunDate) + duration({months: 18})) END AS embargoDate
+           SET t.initialPipelineRunDate = initialPipelineRunDate, t.embargoDate = embargoDate,
+            t.accessLevel = CASE
+             WHEN embargoDate = "" THEN t.accessLevel
+             WHEN toString(date()) > embargoDate
+              AND COALESCE(t.accessLevel, "") IN ["", "MSK Embargo"] THEN "MSK Public"
+             WHEN COALESCE(t.accessLevel, "") = "" THEN "MSK Embargo"
+             ELSE t.accessLevel END
+           """)
+    void batchUpdateTempoDataForSamplePrimaryIds(@Param("primaryIds") List<String> primaryIds,
+            @Param("fallbackDate") String fallbackDate);
 }

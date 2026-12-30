@@ -550,7 +550,7 @@ public class TempoMessageHandlingServiceImpl implements TempoMessageHandlingServ
                                 // only allow updates to cohort sample list if cohort is
                                 // provisional or mskwesrp
                                 String cohortStatus = existingCohort.getLatestCohortComplete().getStatus();
-                                if ((cohortStatus.equalsIgnoreCase("PROVISIONAL")
+                                if (("PROVISIONAL".equalsIgnoreCase(cohortStatus)
                                         || ccJson.getCohortId().equalsIgnoreCase("MSKWESRP"))
                                         && cohortCompleteService.hasCohortSampleListUpdates(existingSamples,
                                                 incomingSamples)) {

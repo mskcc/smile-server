@@ -494,6 +494,11 @@ public class SampleServiceImpl implements SmileSampleService {
     }
 
     @Override
+    public List<String> getSamplePrimaryIdsByCohortId(String cohortId) throws Exception {
+        return sampleRepository.findSamplePrimaryIdsByCohortId(cohortId);
+    }
+
+    @Override
     public List<SmileSample> getSamplesByCmoSampleName(String cmoSampleName) throws Exception {
         List<SmileSample> samples = sampleRepository.findSamplesByCmoSampleName(cmoSampleName);
         if  (samples == null) {
