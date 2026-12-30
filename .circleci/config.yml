@@ -6,7 +6,15 @@ jobs:
     machine:
       image: ubuntu-2004:2024.05.1
     steps:
-      - checkout
+      # clone over https since the repository is public and does not require an ssh key
+      - run:
+          name: "Checkout code over HTTPS..."
+          command: |
+            git init --quiet .
+            git remote add origin https://github.com/mskcc/smile-server.git
+            git fetch --depth 1 origin "$CIRCLE_SHA1"
+            git checkout --quiet --detach FETCH_HEAD
+            git log -1 --oneline
       - run:
           name: "Build project and run checkstyle plugin..."
           command: mvn clean install
